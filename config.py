@@ -61,6 +61,13 @@ DEEPSEEK_BASE_URL: str = _get_env("DEEPSEEK_BASE_URL", "https://api.deepseek.com
 # Chat 模型
 DEEPSEEK_CHAT_MODEL: str = _get_env("DEEPSEEK_CHAT_MODEL", "deepseek-v4-flash")
 
+# LLM 后端："http"（默认，OpenAI-compatible 接口）或 "claude_cli"（调本机 `claude -p`，
+# 走 Claude Code 订阅；此时上面的 DEEPSEEK_* 不再使用）。
+LLM_BACKEND: str = _get_env("LLM_BACKEND", "http") or "http"
+CLAUDE_CLI_PATH: str = _get_env("CLAUDE_CLI_PATH", "claude") or "claude"
+CLAUDE_CLI_MODEL: str = _get_env("CLAUDE_CLI_MODEL", "haiku") or "haiku"
+CLAUDE_CLI_TIMEOUT_SECONDS: int = int(_get_env("CLAUDE_CLI_TIMEOUT_SECONDS", "180") or "180")
+
 # Embedding provider 独立配置。DeepSeek 聊天 API 不提供此项目所需的 embedding 接口，
 # 因此不再隐式复用聊天 key/base_url，避免首次请求才暴露配置错误。
 EMBEDDING_API_KEY: str | None = _get_env("EMBEDDING_API_KEY")

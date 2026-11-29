@@ -16,6 +16,7 @@ import httpx
 import numpy as np
 
 import config
+from core.llm import post_chat
 from config import (
     CONSOLIDATE_MAX_PAIRS,
     CONSOLIDATE_SIMILARITY,
@@ -254,7 +255,7 @@ async def _llm_merge_pair(
 
     try:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            response = await client.post(url, headers=headers, json=payload)
+            response = await post_chat(client, url, headers, payload)
             if response.status_code != 200:
                 logger.warning("融合 LLM 返回 %d: %s", response.status_code, response.text[:200])
                 return None

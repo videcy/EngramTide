@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 import config
+from core.llm import post_chat
 from config import (
     DEEPSEEK_API_KEY,
     DEEPSEEK_BASE_URL,
@@ -121,7 +122,7 @@ async def generate_response(
 
     try:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            response = await client.post(url, headers=headers, json=payload)
+            response = await post_chat(client, url, headers, payload)
 
             if response.status_code != 200:
                 error_summary = response.text[:500]
