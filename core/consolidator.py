@@ -7,9 +7,12 @@ Phase 4 — 记忆合并/去重。
 - 逻辑约束：只合并同类 episodic/emotional，保守阈值 0.92，dry-run 预览。
 """
 
+import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -34,9 +37,10 @@ from core.memory_store import (
     mark_superseded,
     pending_link_memory_ids,
     set_meta,
+    supersede_and_archive,
 )
 from utils.similarity import cosine_similarity
-from utils.time_utils import utc_now
+from utils.time_utils import parse_db_timestamp, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -403,3 +407,150 @@ async def maybe_auto_consolidate() -> ConsolidationReport | None:
         len(epi_emo), len(pairs),
     )
     return await consolidate_memories(dry_run=False)
+
+
+# ── 每日碎片合并 ──────────────────────────────────────────
+
+
+@dataclass
+class DailyMergeReport:
+    groups: int = 0      # 合并成功的组数
+    merged: int = 0      # 被合并（归档）的旧记忆条数
+    created: int = 0     # 新写入的摘要条数
+    skipped: int = 0     # LLM / embedding 失败跳过的组数
+
+
+def find_daily_fragment_groups(
+    memories: list[Memory], now: datetime | None = None
+) -> list[list[Memory]]:
+    """
+    挑出可合并的碎片组：同一会话、同一天（UTC 日期）、满 DAILY_MERGE_AFTER_DAYS 天，
+    低情绪（arousal < DAILY_MERGE_MAX_AROUSAL）、已完成的 episodic，超过 DAILY_MERGE_MIN 条。
+    已经是合并产物的（origin == "consolidate"）不再参与。按日期从旧到新返回。
+    """
+    cutoff = (now or utc_now()) - timedelta(days=config.DAILY_MERGE_AFTER_DAYS)
+    groups: dict[tuple[str, str], list[Memory]] = {}
+    for m in memories:
+        if (
+            m.type != "episodic"
+            or m.unresolved
+            or m.superseded_by is not None
+            or m.origin == "consolidate"
+            or not m.source_conv_id
+            or not m.created_at
+            or m.arousal >= config.DAILY_MERGE_MAX_AROUSAL
+        ):
+            continue
+        created = parse_db_timestamp(m.created_at)
+        if created >= cutoff:
+            continue
+        groups.setdefault((m.source_conv_id, created.date().isoformat()), []).append(m)
+    eligible = [
+        sorted(g, key=lambda m: m.created_at)
+        for key, g in sorted(groups.items(), key=lambda kv: kv[0][1])
+        if len(g) > config.DAILY_MERGE_MIN
+    ]
+    return eligible
+
+
+async def _llm_merge_day(contents: list[str]) -> list[str] | None:
+    """调 LLM 把一天的碎片合成 1–2 条摘要；失败返回 None。"""
+    prompt_path = config.prompt_path("daily_merge.txt")
+    if not prompt_path.exists():
+        logger.error("daily_merge.txt 未找到，无法执行每日合并")
+        return None
+    system_prompt = prompt_path.read_text(encoding="utf-8").replace(
+        "{max_length}", str(CONSOLIDATED_MAX_LENGTH)
+    )
+    user_prompt = "\n".join(f"- {c}" for c in contents)
+
+    url = f"{DEEPSEEK_BASE_URL.rstrip('/')}/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, Any] = {
+        "model": DEEPSEEK_CHAT_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.3,
+        "max_tokens": config.CONSOLIDATE_MAX_TOKENS,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+            response = await post_chat(client, url, headers, payload)
+            if response.status_code != 200:
+                logger.warning("每日合并 LLM 返回 %d: %s", response.status_code, response.text[:200])
+                return None
+            raw = response.json()["choices"][0]["message"]["content"] or ""
+    except Exception as e:
+        logger.warning("每日合并 LLM 调用失败: %s", e)
+        return None
+
+    match = re.search(r"\[.*\]", raw, re.DOTALL)
+    try:
+        items = json.loads(match.group(0)) if match else None
+    except json.JSONDecodeError:
+        items = None
+    if not isinstance(items, list):
+        return None
+    items = [str(i).strip() for i in items if str(i).strip()][:2]
+    return items or None
+
+
+async def merge_daily_fragments(now: datetime | None = None) -> DailyMergeReport:
+    """
+    把同一天零散的低情绪 episodic 合成一两条摘要。旧记忆标记 superseded 并归档，
+    可以用 restore_archived(..., clear_superseded=True) 撤回。
+    """
+    report = DailyMergeReport()
+    if not config.DAILY_MERGE_ENABLED:
+        return report
+
+    groups = find_daily_fragment_groups(list_active_memories(), now=now)
+    for group in groups[: config.DAILY_MERGE_MAX_GROUPS]:
+        summaries = await _llm_merge_day([m.content for m in group])
+        if summaries is None:
+            report.skipped += 1
+            continue
+        try:
+            embeddings = [await embed_text(s) for s in summaries]
+        except Exception as e:
+            logger.warning("每日合并 embedding 失败: %s，跳过该组", e)
+            report.skipped += 1
+            continue
+
+        tags = list(dict.fromkeys(t for m in group for t in m.tags))
+        new_mems = [
+            Memory(
+                memory_id=str(uuid.uuid4()),
+                type="episodic",
+                content=content,
+                valence=sum(m.valence for m in group) / len(group),
+                arousal=max(m.arousal for m in group),
+                created_at=group[0].created_at,
+                last_accessed=max(m.last_accessed or m.created_at for m in group),
+                access_count=sum(m.access_count for m in group),
+                decay_weight=max(m.decay_weight for m in group),
+                embedding=emb,
+                source_conv_id=group[0].source_conv_id,
+                tags=tags,
+                origin="consolidate",
+            )
+            for content, emb in zip(summaries, embeddings)
+        ]
+        for m in new_mems:
+            insert_memory(m)
+        supersede_and_archive([m.memory_id for m in group], new_mems[0].memory_id)
+
+        report.groups += 1
+        report.merged += len(group)
+        report.created += len(new_mems)
+
+    if report.groups:
+        logger.info(
+            "每日碎片合并: %d 组, %d 条 → %d 条摘要", report.groups, report.merged, report.created
+        )
+    return report

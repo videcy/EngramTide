@@ -19,7 +19,7 @@ import numpy as np
 
 import config
 from config import DB_PATH
-from utils.time_utils import utc_now
+from utils.time_utils import parse_db_timestamp, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -1305,6 +1305,42 @@ def clear_unresolved(memory_id: str) -> None:
     )
     conn.commit()
     _bump_data_version()
+
+
+def expire_stale_unresolved(days: int, now=None) -> int:
+    """
+    episodic 挂着 unresolved 超过 days 天、期间没被想起过的，清掉标记。返回条数。
+
+    只动 episodic：emotional 里的担忧不该被定时器宣布「已解决」。
+    「没被想起过」= 从没被访问过，或最后一次访问也早于截止时间。
+    时间戳格式不统一（CURRENT_TIMESTAMP 与 isoformat 并存），所以在 Python 里比较。
+    """
+    if days <= 0:
+        return 0
+    cutoff = (now or utc_now()) - timedelta(days=days)
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT memory_id, created_at, last_accessed, access_count FROM memories "
+        "WHERE type = 'episodic' AND unresolved = 1 AND superseded_by IS NULL"
+    ).fetchall()
+    ids = [
+        r["memory_id"]
+        for r in rows
+        if r["created_at"] and parse_db_timestamp(r["created_at"]) < cutoff
+        and (
+            r["access_count"] == 0
+            or not r["last_accessed"]
+            or parse_db_timestamp(r["last_accessed"]) < cutoff
+        )
+    ]
+    if not ids:
+        return 0
+    with conn:
+        conn.executemany(
+            "UPDATE memories SET unresolved = 0 WHERE memory_id = ?", [(i,) for i in ids]
+        )
+    _bump_data_version()
+    return len(ids)
 
 
 # ── 冲突关系表 ────────────────────────────────────────────

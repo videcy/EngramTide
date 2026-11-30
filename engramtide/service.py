@@ -26,7 +26,11 @@ from typing import Any, Iterable
 
 import config
 import core.memory_store as memory_store
-from core.consolidator import consolidate_memories, find_merge_candidates_capped
+from core.consolidator import (
+    consolidate_memories,
+    find_merge_candidates_capped,
+    merge_daily_fragments,
+)
 from core.context_builder import ConstitutionalMemoryContext
 from core.dehydrator import dehydrate_conversation
 from core.memory_writer import write_memories
@@ -93,6 +97,22 @@ def _report_dict(report: Any) -> dict[str, Any]:
     for key in ("updated", "refined", "conflicted", "damped"):
         data[key] = getattr(report, key, 0)
     return data
+
+
+async def _tidy_after_dehydrate() -> dict[str, Any]:
+    """脱水后的整理：清过期的 unresolved、合并每日碎片。失败只记日志，不影响脱水结果。"""
+    out: dict[str, Any] = {}
+    try:
+        out["expired_unresolved"] = memory_store.expire_stale_unresolved(
+            config.UNRESOLVED_EXPIRE_DAYS
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("清理过期 unresolved 失败: %s", exc)
+    try:
+        out["daily_merge"] = asdict(await merge_daily_fragments())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("每日碎片合并失败: %s", exc)
+    return out
 
 
 _CONFLICT_RELATIONS = ("update", "contradict", "refine")
@@ -311,6 +331,7 @@ class MemoryService:
             result["write_report"] = _report_dict(write_report)
             result["marked_messages"] = memory_store.mark_turns_dehydrated(done)
             result["pending_messages"] = len(rows) - len(done)
+            result["tidy"] = await _tidy_after_dehydrate()
             return result
         finally:
             self._dehydrating.discard(session_id)

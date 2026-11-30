@@ -96,6 +96,8 @@ ANN_BACKEND_THRESHOLD: int = int(_get_env("ANN_BACKEND_THRESHOLD", "20000") or "
 TOP_K_RETRIEVE: int = 5
 MAX_HISTORY_MESSAGES: int = 20
 DEHYDRATE_MAX_ITEMS: int = 8
+# 脱水前附给 LLM 的相近旧记忆条数，用来避免重复、识别状态变化；0 关闭
+DEHYDRATE_CONTEXT_K: int = int(_get_env("DEHYDRATE_CONTEXT_K", "10") or "10")
 REQUEST_TIMEOUT_SECONDS: int = 60
 
 # LLM 输出 token 上限。推理型模型（如 deepseek-v4-flash）的思考 token 也计入
@@ -289,6 +291,19 @@ SUPERSEDED_RETENTION_DAYS: int = int(
 ARCHIVE_RUN_EVERY_SESSIONS: int = int(
     _get_env("ARCHIVE_RUN_EVERY_SESSIONS", "20") or "20"
 )
+
+# episodic 挂着 unresolved 超过这么多天、期间没被想起过，就清掉标记（只清标记，不删不降权）；0 关闭
+UNRESOLVED_EXPIRE_DAYS: int = int(_get_env("UNRESOLVED_EXPIRE_DAYS", "14") or "14")
+
+# 每日碎片合并：同一会话同一天的低情绪、已完成 episodic 超过 DAILY_MERGE_MIN 条，
+# 满 DAILY_MERGE_AFTER_DAYS 天后由 LLM 合成一两条当天摘要。会调用 LLM，默认关闭。
+DAILY_MERGE_ENABLED: bool = (
+    _get_env("DAILY_MERGE_ENABLED", "false").lower() == "true"
+)
+DAILY_MERGE_MIN: int = int(_get_env("DAILY_MERGE_MIN", "4") or "4")
+DAILY_MERGE_AFTER_DAYS: int = int(_get_env("DAILY_MERGE_AFTER_DAYS", "3") or "3")
+DAILY_MERGE_MAX_AROUSAL: float = 0.5   # 唤醒度低于它才算「低情绪」，可参与合并
+DAILY_MERGE_MAX_GROUPS: int = int(_get_env("DAILY_MERGE_MAX_GROUPS", "5") or "5")  # 单次最多合并几组（控 LLM 成本）
 
 CONSOLIDATE_AUTO_ENABLED: bool = (
     _get_env("CONSOLIDATE_AUTO_ENABLED", "false").lower() == "true"
