@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 import config
+from core.llm import post_chat
 from config import (
     DEEPSEEK_API_KEY,
     DEEPSEEK_BASE_URL,
@@ -32,7 +33,8 @@ from config import (
     TOPIC_SPLIT_ENABLED,
 )
 from core.embedding import embed_text
-from core.memory_store import Memory
+from core.memory_store import Memory, list_active_memories
+from core.vector_index import similarity_map
 
 logger = logging.getLogger(__name__)
 
@@ -264,7 +266,7 @@ async def split_conversation(
 
     try:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            response = await client.post(url, headers=headers, json=payload)
+            response = await post_chat(client, url, headers, payload)
             if response.status_code != 200:
                 error_summary = response.text[:500]
                 raise httpx.HTTPStatusError(
@@ -329,6 +331,32 @@ async def split_conversation(
 # ── 单段脱水（内部）───────────────────────────────────────
 
 
+async def _existing_memories_block(conversation_text: str) -> str:
+    """捞出库里与本段对话最相近的旧记忆，拼成提示块；关闭或失败时返回空串。"""
+    k = config.DEHYDRATE_CONTEXT_K
+    if k <= 0:
+        return ""
+    try:
+        memories = list_active_memories()
+        if not memories:
+            return ""
+        sims = similarity_map(await embed_text(conversation_text[:4000]), memories)
+    except Exception as e:
+        logger.warning("脱水前检索旧记忆失败，按无上下文继续: %s", e)
+        return ""
+    by_id = {m.memory_id: m for m in memories}
+    top = sorted(sims.items(), key=lambda kv: kv[1], reverse=True)[:k]
+    lines = []
+    for mid, _ in top:
+        m = by_id[mid]
+        flag = "，未完成" if m.unresolved else ""
+        lines.append(f"- [{m.type}{flag}] {m.content}")
+    if not lines:
+        return ""
+    return "## 已有记忆（库里已经有了，供参考）\n" + "\n".join(lines)
+
+
+
 async def _dehydrate_segment(
     messages: list[dict[str, str]],
     source_conv_id: str,
@@ -348,6 +376,10 @@ async def _dehydrate_segment(
 
     conversation_text = _format_conversation(messages)
     system_prompt = prompt_template.replace("{max_items}", str(DEHYDRATE_MAX_ITEMS))
+    user_content = f"请提取以下对话中的记忆：\n\n{conversation_text}"
+    existing_block = await _existing_memories_block(conversation_text)
+    if existing_block:
+        user_content = existing_block + "\n\n" + user_content
 
     url = f"{DEEPSEEK_BASE_URL.rstrip('/')}/v1/chat/completions"
     headers = {
@@ -358,14 +390,14 @@ async def _dehydrate_segment(
         "model": DEEPSEEK_CHAT_MODEL,
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"请提取以下对话中的记忆：\n\n{conversation_text}"},
+            {"role": "user", "content": user_content},
         ],
         "temperature": 0.3,
         "max_tokens": config.DEHYDRATE_MAX_TOKENS,
     }
 
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-        response = await client.post(url, headers=headers, json=payload)
+        response = await post_chat(client, url, headers, payload)
         if response.status_code != 200:
             error_summary = response.text[:500]
             raise httpx.HTTPStatusError(

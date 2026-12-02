@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 
 import config
+from core.llm import post_chat
 from core.memory_store import Memory
 from utils.similarity import cosine_similarity
 
@@ -190,7 +191,7 @@ async def _call_judge_llm(system_prompt: str, user_prompt: str) -> str | None:
     }
     try:
         async with httpx.AsyncClient(timeout=config.REQUEST_TIMEOUT_SECONDS) as client:
-            response = await client.post(url, headers=headers, json=payload)
+            response = await post_chat(client, url, headers, payload)
             if response.status_code != 200:
                 logger.warning("冲突判定 LLM 返回 %d: %s", response.status_code, response.text[:200])
                 return None

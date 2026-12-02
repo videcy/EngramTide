@@ -210,8 +210,12 @@ class EngramTide:
         ]
 
     def restore_archived(self, memory_ids: Iterable[str]) -> int:
-        """Move archived memories back into the hot table."""
-        return memory_store.restore_archived(list(memory_ids))
+        """Move archived memories back into the hot table (and back into active use).
+
+        Clears superseded_by too: a restored memory that still points at its
+        replacement would stay invisible and get purged later.
+        """
+        return memory_store.restore_archived(list(memory_ids), clear_superseded=True)
 
     def run_maintenance(self, *, force: bool = True) -> MaintenanceReport:
         """Run archiving / retention maintenance on demand."""
