@@ -61,6 +61,13 @@ DEEPSEEK_BASE_URL: str = _get_env("DEEPSEEK_BASE_URL", "https://api.deepseek.com
 # Chat 模型
 DEEPSEEK_CHAT_MODEL: str = _get_env("DEEPSEEK_CHAT_MODEL", "deepseek-v4-flash")
 
+# LLM 后端："http"（默认，OpenAI-compatible 接口）或 "claude_cli"（调本机 `claude -p`，
+# 走 Claude Code 订阅；此时上面的 DEEPSEEK_* 不再使用）。
+LLM_BACKEND: str = _get_env("LLM_BACKEND", "http") or "http"
+CLAUDE_CLI_PATH: str = _get_env("CLAUDE_CLI_PATH", "claude") or "claude"
+CLAUDE_CLI_MODEL: str = _get_env("CLAUDE_CLI_MODEL", "haiku") or "haiku"
+CLAUDE_CLI_TIMEOUT_SECONDS: int = int(_get_env("CLAUDE_CLI_TIMEOUT_SECONDS", "180") or "180")
+
 # Embedding provider 独立配置。DeepSeek 聊天 API 不提供此项目所需的 embedding 接口，
 # 因此不再隐式复用聊天 key/base_url，避免首次请求才暴露配置错误。
 EMBEDDING_API_KEY: str | None = _get_env("EMBEDDING_API_KEY")
@@ -89,6 +96,8 @@ ANN_BACKEND_THRESHOLD: int = int(_get_env("ANN_BACKEND_THRESHOLD", "20000") or "
 TOP_K_RETRIEVE: int = 5
 MAX_HISTORY_MESSAGES: int = 20
 DEHYDRATE_MAX_ITEMS: int = 8
+# 脱水前附给 LLM 的相近旧记忆条数，用来避免重复、识别状态变化；0 关闭
+DEHYDRATE_CONTEXT_K: int = int(_get_env("DEHYDRATE_CONTEXT_K", "10") or "10")
 REQUEST_TIMEOUT_SECONDS: int = 60
 
 # LLM 输出 token 上限。推理型模型（如 deepseek-v4-flash）的思考 token 也计入
@@ -282,6 +291,19 @@ SUPERSEDED_RETENTION_DAYS: int = int(
 ARCHIVE_RUN_EVERY_SESSIONS: int = int(
     _get_env("ARCHIVE_RUN_EVERY_SESSIONS", "20") or "20"
 )
+
+# episodic 挂着 unresolved 超过这么多天、期间没被想起过，就清掉标记（只清标记，不删不降权）；0 关闭
+UNRESOLVED_EXPIRE_DAYS: int = int(_get_env("UNRESOLVED_EXPIRE_DAYS", "14") or "14")
+
+# 每日碎片合并：同一会话同一天的低情绪、已完成 episodic 超过 DAILY_MERGE_MIN 条，
+# 满 DAILY_MERGE_AFTER_DAYS 天后由 LLM 合成一两条当天摘要。会调用 LLM，默认关闭。
+DAILY_MERGE_ENABLED: bool = (
+    _get_env("DAILY_MERGE_ENABLED", "false").lower() == "true"
+)
+DAILY_MERGE_MIN: int = int(_get_env("DAILY_MERGE_MIN", "4") or "4")
+DAILY_MERGE_AFTER_DAYS: int = int(_get_env("DAILY_MERGE_AFTER_DAYS", "3") or "3")
+DAILY_MERGE_MAX_AROUSAL: float = 0.5   # 唤醒度低于它才算「低情绪」，可参与合并
+DAILY_MERGE_MAX_GROUPS: int = int(_get_env("DAILY_MERGE_MAX_GROUPS", "5") or "5")  # 单次最多合并几组（控 LLM 成本）
 
 CONSOLIDATE_AUTO_ENABLED: bool = (
     _get_env("CONSOLIDATE_AUTO_ENABLED", "false").lower() == "true"
