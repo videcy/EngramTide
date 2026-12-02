@@ -2,61 +2,66 @@
 
 # EngramTide
 
-### AI Agent 的长期记忆层 —— 会遗忘，也会被一句话重新唤醒
+### A long-term memory layer for AI agents — it forgets, and one sentence can bring it back
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP-6C47FF)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22A699.svg)](LICENSE)
 
-[30 秒看懂](#它解决什么问题) · [快速开始](#60-秒跑起来) · [接入方式](#接入方式) ·
-[调参与调试](#它敢让你查也敢让你关) · [为什么这么设计](#为什么这么设计)
+[The problem](#the-problem) · [Quick start](#quick-start) · [Integration](#integration) ·
+[Inspect and switch off](#inspect-everything-switch-off-anything) · [Design rationale](#why-it-works-this-way)
+
+**English** · [简体中文](README.zh-CN.md)
 
 </div>
 
 ---
 
-## 它解决什么问题
+## The problem
 
-大多数 Agent 记忆方案是「只增不减的向量库 + top-k 检索」：**检索不到，就等于不存在。**
+Most agent memory is an append-only vector store plus top-k retrieval: **if it isn't retrieved, it doesn't exist.**
 
-EngramTide 给记忆加了时间和状态。沉底的记忆不会被删，只是暂时排不进候选池；
-当你说的话和它相关时，它会在**当轮**被拉回来。
+EngramTide gives memories time and state. A memory that has sunk is not deleted — it just
+stops making the candidate pool. When you say something related, it comes back **in that
+same turn**.
 
-下面是一轮对话里 `/debug activation` 和 `/debug retrieval` 的输出：
+Here is `/debug activation` and `/debug retrieval` output from a single turn:
 
 ```text
-👤 你: 我准备把上次那个爬虫重写一遍
+👤 You: I'm going to rewrite that scraper from last time
 
-📊 本会话累计激活: 强 1 / 轻 4 / 唤醒 1 / 抑制 2
-  最近一轮明细:
-    [strong|sim=0.61|w 0.08→0.28] 三月被反爬封了 IP，改用了 Playwright + 住宅代理
+📊 Session activations: strong 1 / mild 4 / revived 1 / suppressed 2
+  Latest turn:
+    [strong|sim=0.61|w 0.08→0.28] Got IP-banned by anti-bot in March; switched to Playwright + residential proxies
 
---- 最近一轮检索分数分解 ---
-  [vec=0.61|kw=0.42|w=0.28|→0.155] [episodic] 三月被反爬封了 IP，改用了...
+--- Latest retrieval score breakdown ---
+  [vec=0.61|kw=0.42|w=0.28|→0.155] [episodic] Got IP-banned by anti-bot in March...
 ```
 
-`w 0.08→0.28` 就是这件事的全部：这条记忆的权重已经衰减到 0.08，低于 0.1 的检索
-门槛——上一轮它还是查不到的。你提了「爬虫」，它这一轮就回来了。
+`w 0.08→0.28` is the whole idea. This memory's weight had decayed to 0.08, below the 0.1
+retrieval floor — one turn earlier it could not be found. You mentioned the scraper, and it
+came back.
 
-**不是搜索框，是真的会想起来。**
+**Not a search box. It actually remembers.**
 
-而且这一整套激活和衰减是**纯向量计算 + 纯数学，零 LLM 调用**。只有会话结束时的
-话题分割与脱水才会花钱。接进你的 Agent 不会让每轮对话多几次 API 往返。
+All of this activation and decay is **pure vector math, with zero LLM calls**. Only topic
+splitting and dehydration at the end of a session cost tokens, so plugging EngramTide into
+your agent adds no extra API round-trips per turn.
 
-## 60 秒跑起来
+## Quick start
 
 ```powershell
-git clone -b perf/lightweight https://github.com/videcy/EngramTide.git
+git clone https://github.com/videcy/EngramTide.git
 cd EngramTide
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-copy .env.example .env    # 填入 API Key
+copy .env.example .env    # fill in your API keys
 python main.py
 ```
 
-需要 Python 3.10+、一个 DeepSeek Chat API，以及一个兼容 OpenAI `/v1/embeddings`
-协议的 Embedding 服务：
+You need Python 3.10+, a chat LLM, and an embedding service that speaks the OpenAI
+`/v1/embeddings` protocol:
 
 ```dotenv
 DEEPSEEK_API_KEY=sk-your-actual-key
@@ -66,123 +71,174 @@ EMBEDDING_BASE_URL=https://your-embedding-provider.example.com
 EMBEDDING_MODEL=text-embedding-3-small
 ```
 
-启动时会自动执行衰减更新并提取浮现记忆；活跃 episodic/emotional 超过 500 条时
-会提示运行 `/consolidate preview`。
+The chat LLM defaults to any OpenAI-compatible endpoint (DeepSeek out of the box). Set
+`LLM_BACKEND=claude_cli` to route LLM work through the local `claude -p` CLI instead
+(`CLAUDE_CLI_MODEL` defaults to `haiku`), so dehydration runs on an existing Claude
+subscription with no separate API key.
 
-## 四类记忆
+On startup EngramTide runs a decay pass and collects surfacing memories. When active
+episodic/emotional memories exceed 500 it suggests running `/consolidate preview`.
 
-| 类型 | 装什么 | 生命周期 |
+## Four kinds of memory
+
+| Type | Holds | Lifecycle |
 | --- | --- | --- |
-| `semantic` | 用户事实、稳定知识 | 不衰减；新事实可覆盖旧事实 |
-| `episodic` | 发生过的事件与经历 | 随时间衰减；可被相关语境重新激活 |
-| `emotional` | 带有情绪效价与唤醒度的体验 | 高唤醒记忆衰减更慢；相似体验可强化 |
-| `procedural` | 偏好、规则、做事方式 | 不衰减；写入时去重 |
+| `semantic` | Facts about the user, stable knowledge | Never decays; a new fact can replace an old one |
+| `episodic` | Events and experiences | Decays over time; can be reactivated by related context |
+| `emotional` | Experiences with valence and arousal | High-arousal memories decay more slowly; similar experiences reinforce |
+| `procedural` | Preferences, rules, ways of doing things | Never decays; deduplicated on write |
 
-事实、经历、情绪和习惯不该用同一套规则粗放管理——这是 EngramTide 所有机制的起点。
-写入、衰减、激活、检索和合并策略都按类型分开执行。
+Facts, events, feelings and habits should not be managed by one blunt rule — every mechanism
+in EngramTide starts from this. Writing, decay, activation, retrieval and consolidation all
+run per type.
 
-## 它敢让你查，也敢让你关
+## When new memories disagree with old ones
 
-记忆系统最大的信任问题是「它到底记住了什么、凭什么给我这条」。
+People change their minds, plans get cancelled, and the agent sometimes hears things wrong.
+A memory layer that blindly appends ends up holding both "she hates coffee" and "she drinks
+coffee every morning".
 
-| 命令 | 看到什么 |
+On every write, EngramTide recalls the closest existing memories (pure vector math), then
+judges each new/old pair in **one batched LLM call** as `duplicate`, `refine`, `update`,
+`contradict` or `unrelated`, falling back to rules pair-by-pair if the LLM output is
+missing or invalid:
+
+- **duplicate / refine** — reinforce or merge into the existing memory.
+- **update** — the new memory supersedes the old one; the old one is archived, not deleted,
+  and `undo_supersede` reverses it.
+- **contradict** — if the old memory is well-used (`access_count ≥ CONFLICT_PROTECT_ACCESS`)
+  it is not overwritten. The pair is held as a pending conflict, surfaced to the agent so it
+  can ask the user, and resolved with `/conflicts resolve <n> new|old|both`. Unresolved
+  conflicts default to the newer memory after `CONFLICT_PENDING_EXPIRE_DAYS`.
+- **attitude flips** on emotional memories damp the old memory's weight instead of erasing it.
+
+`/debug conflicts` shows every judgment from the latest write, including similarity, who
+judged it (LLM or rule) and why.
+
+Dehydration also sees the closest existing memories, so it writes "the plan changed" instead
+of a second, disconnected memory. Unfinished-task markers on episodic memories expire after
+`UNRESOLVED_EXPIRE_DAYS`, and an optional daily merge condenses a day's low-emotion
+fragments into one or two summaries.
+
+## Inspect everything, switch off anything
+
+The biggest trust problem in a memory system is "what does it remember, and why did it give
+me *this*?"
+
+| Command | Shows |
 | --- | --- |
-| `/debug retrieval` | 最近一轮 Top-K 的分数分解 `[vec=\|kw=\|w=\|→]` |
-| `/debug activation` | 本会话强/轻/唤醒/抑制统计与最近一轮明细 |
-| `/debug decay` | 最近一次衰减摘要 |
-| `/debug surface` | 当前自主浮现的记忆列表 |
-| `/debug context` | Token 预算用量（估算/预算/收录/丢弃） |
-| `/stats` | 记忆规模、类型分布、近 30 天净增长、DB 体积 |
-| `/archive <关键词>` | 翻查已归档的记忆——**归档不是删除** |
+| `/debug retrieval` | Score breakdown of the latest top-k `[vec=\|kw=\|w=\|→]` |
+| `/debug activation` | Strong / mild / revived / suppressed counts for the session, plus the latest turn |
+| `/debug decay` | Summary of the latest decay pass |
+| `/debug surface` | Memories currently surfacing on their own |
+| `/debug context` | Token budget usage (estimated / budget / included / dropped) |
+| `/debug conflicts` | Conflict judgments from the latest write |
+| `/stats` | Memory count, type distribution, 30-day net growth, DB size |
+| `/archive <keyword>` | Search archived memories — **archiving is not deleting** |
 
-每个机制都能单独关掉做对照实验，关闭后的行为逐条写明：
+Every mechanism can be switched off on its own for ablation, and the fallback behaviour is
+documented:
 
-| 变量 | 默认 | 关闭后行为 |
+| Variable | Default | When off |
 | --- | --- | --- |
-| `CONTEXT_AWARE_ENABLED` | true | 关闭逐轮语义激活 |
-| `TOPIC_SPLIT_ENABLED` | true | 不分割话题，整段会话直接脱水 |
-| `KEYWORD_CHANNEL_ENABLED` | true | 只使用向量相似度检索 |
-| `MILD_ONCE_PER_SESSION` | true | 轻激活不设会话内次数上限 |
-| `FTS_ENABLED` | true | 关键词通道回落到 rapidfuzz 全表模糊匹配 |
-| `ARCHIVE_ENABLED` | true | 不做冷归档（记忆库恢复为只增不减） |
-| `EPISODIC_DEDUP_ENABLED` | true | episodic 恢复无条件直写，不做近重复强化 |
-| `DECAY_LOG_ENABLED` | **false** | 打开后记录每条记忆每次衰减（会显著增大 DB） |
-| `ACCESS_LOG_ENABLED` | **false** | 打开后记录每次计访问事件（同上） |
-| `CONSOLIDATE_AUTO_ENABLED` | **false** | 打开后退出时自动合并近重复（会发起 LLM 调用） |
+| `CONTEXT_AWARE_ENABLED` | true | No per-turn semantic activation |
+| `TOPIC_SPLIT_ENABLED` | true | No topic splitting; the whole session is dehydrated at once |
+| `KEYWORD_CHANNEL_ENABLED` | true | Vector similarity only |
+| `MILD_ONCE_PER_SESSION` | true | No per-session cap on mild activation |
+| `FTS_ENABLED` | true | Keyword channel falls back to rapidfuzz fuzzy matching over the whole table |
+| `ARCHIVE_ENABLED` | true | No cold archiving (the store becomes append-only again) |
+| `EPISODIC_DEDUP_ENABLED` | true | Episodic memories are written unconditionally, no near-duplicate reinforcement |
+| `CONFLICT_DETECT_ENABLED` | true | Write pipeline is field-for-field identical to the pre-conflict version |
+| `CONFLICT_LLM_JUDGE_ENABLED` | true | Rules only; zero extra LLM calls on write |
+| `DAILY_MERGE_ENABLED` | **false** | When on, merges a day's low-emotion fragments after `DAILY_MERGE_AFTER_DAYS` (makes LLM calls) |
+| `DECAY_LOG_ENABLED` | **false** | When on, logs every decay of every memory (grows the DB considerably) |
+| `ACCESS_LOG_ENABLED` | **false** | When on, logs every access event (same caveat) |
+| `CONSOLIDATE_AUTO_ENABLED` | **false** | When on, merges near-duplicates on exit (makes LLM calls) |
 
-出事能查，不好用能关。这是能接进生产的前提。
+If something goes wrong you can trace it; if something doesn't help you can turn it off.
+That is the bar for running it in production.
 
-## 工作原理
+## How it works
 
-### 一轮对话的完整闭环
+### The full loop of a conversation
 
 ```text
-对话 → 话题分割与脱水 → 类型感知写入 → 衰减与自主浮现 → 逐轮情境激活
-     → 向量/关键词双通道检索 → Token 预算截断 → 带记忆回复
+Conversation → topic split & dehydrate → type-aware write (with conflict judgment)
+             → decay & surfacing → per-turn contextual activation
+             → vector + keyword retrieval → token-budget trimming → reply with memory
 ```
 
 ```mermaid
 flowchart TD
-    A["会话启动"] --> B["衰减更新（纯数学）"]
-    B --> C["收集自主浮现记忆"]
-    C --> D["接收用户输入"]
-    D --> E["生成 Embedding"]
-    E --> F["Context-Aware 激活"]
-    F --> G["向量 + 关键词双通道检索"]
-    G --> H["合并浮现与检索结果"]
-    H --> I["四类分组与 Token 预算裁剪"]
-    I --> J["注入 Agent 上下文并生成回复"]
-    J --> K{"会话结束？"}
-    K -- "否" --> D
-    K -- "是" --> L["按话题分割会话"]
-    L --> M["逐段脱水"]
-    M --> N{"类型感知写入"}
-    N --> O["semantic：覆盖检测"]
-    N --> P["emotional：强化检测"]
-    N --> Q["procedural：去重"]
-    N --> R["episodic：直接写入"]
+    A["Session start"] --> B["Decay pass (pure math)"]
+    B --> C["Collect surfacing memories"]
+    C --> D["User input"]
+    D --> E["Embed"]
+    E --> F["Context-aware activation"]
+    F --> G["Vector + keyword retrieval"]
+    G --> H["Merge surfaced and retrieved"]
+    H --> I["Group by type, trim to token budget"]
+    I --> J["Inject into agent context and reply"]
+    J --> K{"Session over?"}
+    K -- "No" --> D
+    K -- "Yes" --> L["Split session by topic"]
+    L --> M["Dehydrate each segment"]
+    M --> N["Recall candidates, judge relations"]
+    N --> O["semantic: replace / conflict"]
+    N --> P["emotional: reinforce / damp"]
+    N --> Q["procedural: dedupe"]
+    N --> R["episodic: dedupe / write"]
 ```
 
-### 激活与唤醒
+### Activation and revival
 
-- **逐轮激活引擎**：每轮用户输入后、检索之前，按余弦相似度对 episodic/emotional
-  记忆做激活——强激活（sim > `SIMILARITY_HIGH`，+0.2 并计访问）/ 轻激活
-  （sim > `SIMILARITY_MID`，+0.05 不计访问）。纯向量计算，零 LLM 调用。
-- **休眠唤醒**：沉底记忆（decay_weight < 0.1，检索不到但未删除）被相关输入强激活后，
-  当轮立即重回检索候选池。
-- **可配置阈值**：默认 `SIMILARITY_MID=0.33`、`SIMILARITY_HIGH=0.56`，均可通过同名
-  环境变量覆盖；`check_config()` 强制检查 `0 < MID < HIGH ≤ 1`。
-  `scripts/calibrate_thresholds.py` 提供 P95/P25 重标定协议。
-- **轻激活会话上限**：`MILD_ONCE_PER_SESSION`——同一会话内同一记忆至多轻激活 1 次
-  （强激活不设限），抑制发生在截断之前，不占槽位。
+- **Per-turn activation engine** — after each user input and before retrieval,
+  episodic/emotional memories are activated by cosine similarity: strong (sim >
+  `SIMILARITY_HIGH`, +0.2 and counts as an access) or mild (sim > `SIMILARITY_MID`, +0.05,
+  not counted). Pure vector math, zero LLM calls.
+- **Dormant revival** — a sunk memory (decay_weight < 0.1, unretrievable but not deleted)
+  that gets strongly activated rejoins the retrieval pool in the same turn.
+- **Configurable thresholds** — defaults `SIMILARITY_MID=0.33` and `SIMILARITY_HIGH=0.56`,
+  overridable by environment variables of the same name; `check_config()` enforces
+  `0 < MID < HIGH ≤ 1`. `scripts/calibrate_thresholds.py` implements a P95/P25
+  recalibration protocol.
+- **Mild activation cap** — with `MILD_ONCE_PER_SESSION`, a memory is mildly activated at
+  most once per session (strong activation is uncapped). Suppression happens before
+  truncation, so it does not take a slot.
 
-### 检索与上下文
+### Retrieval and context
 
-- **话题分割**：退出脱水前先调 LLM 按话题切分会话，每段独立脱水（embedding 语义更纯）；
-  索引校验失败或 LLM 失败时整段回退，单段失败不牵连其余段（记忆零丢失）。
-- **双通道检索**：`(0.7·向量 + 0.3·关键词) × decay_weight`，关键词通道兜住人名和
-  专有名词。向量通道是一次归一化矩阵乘（激活与检索共用同一份相似度）；关键词通道走
-  SQLite 内置 FTS5 倒排索引（`trigram` 分词，对中文有效），bm25 分在候选集内
-  min-max 归一化到 [0, 1]。FTS5 不可用或查询项不足 3 字符时降级 rapidfuzz，
-  再不可用则退化为纯向量。
-- **Token 预算**：`MAX_CONTEXT_TOKENS=1500` 替代字符数近似——DeepSeek 系数保守
-  估算器（宁高勿低），按条截断、procedural 保底、被丢弃的记忆不计访问。
+- **Topic splitting** — before dehydrating, an LLM splits the session by topic and each
+  segment is dehydrated separately, giving purer embeddings. If index validation or the LLM
+  fails, the whole session falls back to one segment; one failed segment never affects the
+  others (zero memory loss).
+- **Two-channel retrieval** — `(0.7·vector + 0.3·keyword) × decay_weight`; the keyword
+  channel catches names and proper nouns. The vector channel is a single normalized matrix
+  multiply (activation and retrieval share the same similarities). The keyword channel uses
+  SQLite's built-in FTS5 index with the `trigram` tokenizer (works for Chinese), with bm25
+  min-max normalized to [0, 1] within the candidate set. If FTS5 is unavailable or the query
+  is under 3 characters it falls back to rapidfuzz, then to vector-only.
+- **Token budget** — `MAX_CONTEXT_TOKENS=1500` instead of a character-count heuristic. A
+  conservative estimator (errs high) truncates per memory, always keeps procedural memories,
+  and dropped memories are not counted as accessed.
 
-### 记忆增长治理
+### Keeping growth in check
 
-- **冷归档**给「只增不减」的记忆库补上出口：沉底（`decay_weight` 触底）+ 从未被
-  检索过（`access_count == 0`）+ 超过 `ARCHIVE_IDLE_DAYS` 无访问的 episodic 会移入
-  `memories_archive`。**归档不是删除**：数据与向量都还在，`/archive <关键词>` 随时
-  能翻出来，休眠唤醒机制不受影响。被真正用过的记忆永远不会被归档。
-- **记忆合并**：`/consolidate` 手动触发——同类型、相似度 > 0.92 的近重复对由 LLM
-  融合为一条，旧记忆 `superseded_by` 指向新记忆；`preview` 模式零成本预览。
+- **Cold archiving** gives an append-only store a way out. Episodic memories that have sunk
+  to the floor, were never retrieved (`access_count == 0`) and have been idle longer than
+  `ARCHIVE_IDLE_DAYS` move to `memories_archive`. **Archiving is not deleting**: data and
+  vectors stay, `/archive <keyword>` finds them, and revival still works. A memory that was
+  actually used is never archived.
+- **Consolidation** — `/consolidate` merges same-type pairs with similarity > 0.92 into one
+  memory via the LLM; the old memory's `superseded_by` points to the new one. `preview` mode
+  costs nothing.
 
-## 接入方式
+## Integration
 
 ### Python API
 
-除自带 CLI 外，EngramTide 提供本地 Python API。调用方在仓库根目录运行，或将仓库
-根目录加入其 Python 环境后即可导入：
+Besides the bundled CLI, EngramTide provides a local Python API. Run from the repo root, or
+add the repo root to your Python environment:
 
 ```python
 from engramtide import EngramTide
@@ -196,69 +252,72 @@ async def run_conversation(agent, user_inputs: list[str]) -> list[str]:
     for user_input in user_inputs:
         prepared = await session.prepare_turn(user_input)
 
-        # 四类记忆片段，可按宿主 Agent 的 prompt 格式自行组装。
+        # Four groups of memory snippets; format them for your agent's prompt.
         sections = prepared.prompt_sections()
         response = await agent.generate(
             user_input=user_input,
             memory_context=sections,
         )
 
-        # 只有真正交给 Agent 使用的记忆才计访问；同一 turn 重试不会重复计数。
+        # Only memories actually handed to the agent count as accessed;
+        # retrying the same turn does not double-count.
         session.acknowledge_used(prepared.turn_id)
         session.add_message("assistant", response)
         responses.append(response)
 
-    # 整段对话结束后统一提取并写入新记忆。
+    # Extract and write new memories once the conversation is over.
     await session.end()
     engine.close()
     return responses
 ```
 
-| 接口 | 作用 |
+| API | Purpose |
 | --- | --- |
-| `EngramTide.start_session()` | 执行衰减并收集本会话的自主浮现候选 |
-| `session.prepare_turn()` | 语义激活、检索并按 Token 预算生成四类记忆上下文 |
-| `session.acknowledge_used()` | 对宿主实际采用的记忆计访问，支持幂等重试 |
-| `session.add_message()` | 记录宿主 Agent 的回复，供会话结束时提取记忆 |
-| `session.end()` | 话题分割、脱水并执行类型感知写入 |
-| `list_memories()` / `get_memory()` | 查看当前记忆 |
-| `export_memories()` | 导出不含 embedding 的 JSON-compatible 数据 |
-| `delete_memories()` | 硬删除记忆及其访问/衰减日志 |
-| `remember()` | 显式写入一条记忆，走类型感知写入管线 |
-| `search_memories()` | 纯读检索：不激活、不计访问、不改权重 |
+| `EngramTide.start_session()` | Run decay and collect surfacing candidates for the session |
+| `session.prepare_turn()` | Activate, retrieve, and build four-group memory context within the token budget |
+| `session.acknowledge_used()` | Count access for memories the host actually used; idempotent on retry |
+| `session.add_message()` | Record the host agent's reply for extraction at session end |
+| `session.end()` | Topic split, dehydrate, and run the type-aware write pipeline |
+| `list_memories()` / `get_memory()` | Inspect current memories |
+| `export_memories()` | Export JSON-compatible data without embeddings |
+| `delete_memories()` | Hard-delete memories and their access/decay logs |
+| `remember()` | Explicitly write one memory through the type-aware pipeline |
+| `search_memories()` | Read-only search: no activation, no access count, no weight change |
 
-Python API 当前采用单进程、单 SQLite 数据库模型；不要在同一进程中并行创建指向不同
-数据库的多个 `EngramTide` 实例。`prepare_turn()` 会记录用户消息，宿主生成回复后应
-调用 `add_message("assistant", response)`。若宿主最终没有采用某些记忆，可以向
-`acknowledge_used(turn_id, memory_ids=[...])` 只传实际使用的 ID。
+The Python API currently assumes one process and one SQLite database; don't create several
+`EngramTide` instances pointing at different databases in the same process.
+`prepare_turn()` records the user message; after the host replies, call
+`add_message("assistant", response)`. If the host ends up using only some memories, pass
+just those IDs to `acknowledge_used(turn_id, memory_ids=[...])`.
 
-### Claude Code：hook 注入 + MCP 写入
+### Claude Code: hook injection + MCP writes
 
-EngramTide 以单进程服务运行，同时提供两类接口，共用一个 SQLite 连接、一份向量缓存
-和一份会话状态：
+EngramTide runs as a single service with two interfaces sharing one SQLite connection, one
+vector cache and one session state:
 
-| 接口 | 端点 | 职责 |
+| Interface | Endpoint | Role |
 | --- | --- | --- |
-| HTTP hook | `/hooks/claude-code/*` | **读**：每轮自动注入记忆；记录对话原文 |
-| MCP | `/mcp` | **写**：脱水、显式写入、合并、删除，以及只读的查询和统计 |
+| HTTP hook | `/hooks/claude-code/*` | **Read**: inject memories every turn; record the raw conversation |
+| MCP | `/mcp` | **Write**: dehydrate, remember, consolidate, forget, resolve conflicts; plus read-only queries and stats |
 
-记忆注入不靠模型调用工具：Claude Code 每次提交 prompt 都会触发 `UserPromptSubmit`
-hook，服务端完成激活、检索和预算截断后，以 `additionalContext` 返回。hook 从不写
-记忆；记忆只在显式调用 MCP 工具时写入。
+Injection does not depend on the model choosing to call a tool. Every prompt triggers Claude
+Code's `UserPromptSubmit` hook; the server activates, retrieves and trims, then returns the
+memories as `additionalContext`. Hooks never write memories — writes only happen through
+explicit MCP calls.
 
-**1. 启动服务**
+**1. Start the service**
 
 ```powershell
 python -m engramtide.mcp
 ```
 
-**2. 注册 MCP（写入工具）**
+**2. Register MCP (write tools)**
 
 ```bash
 claude mcp add --transport http engramtide http://127.0.0.1:8765/mcp
 ```
 
-**3. 配置 hook**（`~/.claude/settings.json`）
+**3. Configure hooks** (`~/.claude/settings.json`)
 
 ```json
 {
@@ -276,211 +335,230 @@ claude mcp add --transport http engramtide http://127.0.0.1:8765/mcp
 }
 ```
 
-三个 hook 各管一件事：
+Each hook does one thing:
 
-| hook | 做什么 |
+| Hook | What it does |
 | --- | --- |
-| `UserPromptSubmit` | 记录用户输入；首个 prompt 时懒建会话（衰减 + 维护 + 浮现）；逐轮激活、检索并注入。注入的记忆当轮计访问 |
-| `Stop` | 记录本轮助手的最终回复，供之后脱水 |
-| `PostCompact` | 上下文压缩后，允许之前注入过的记忆再次注入 |
+| `UserPromptSubmit` | Records user input; lazily creates the session on the first prompt (decay + maintenance + surfacing); activates, retrieves and injects. Injected memories count as accessed |
+| `Stop` | Records the assistant's final reply for later dehydration |
+| `PostCompact` | After context compaction, allows previously injected memories to be injected again |
 
-同一会话里已注入的记忆不会重复注入（它们还在上下文里）。斜杠命令和过短的输入只记录、
-不注入。服务出故障时 hook 一律返回空响应，**不会阻塞或打扰用户的输入**。
+Memories already injected in a session are not injected again (they're still in context).
+Slash commands and very short inputs are recorded but not injected. If the service fails,
+hooks return an empty response — **they never block or interrupt the user's input**.
 
-不支持 `type: "http"` 的旧版 Claude Code 可改用 command hook，脚本只依赖标准库：
+Older Claude Code versions without `type: "http"` can use a command hook; the script needs
+only the standard library:
 
 ```json
 { "type": "command", "command": "python /path/to/EngramTide/scripts/claude_hook.py user-prompt-submit" }
 ```
 
-`stop` 和 `post-compact` 同理。
+Same for `stop` and `post-compact`.
 
-**4. 写入记忆**
+**4. Writing memories**
 
-| 工具 | 作用 |
+| Tool | Purpose |
 | --- | --- |
-| `dehydrate` | 把对话原文中尚未处理的部分话题分割、脱水并写入。可重复调用，只处理新增轮次；`scope="pending"` 补扫所有会话；`dry_run` 只预览 |
-| `remember` | 显式写一条记忆，覆盖/强化/去重规则照常生效 |
-| `consolidate` | 合并近重复记忆，默认只预览 |
-| `forget` | 不可恢复的硬删除，调用前应获得用户明确确认 |
-| `restore_archived` / `run_maintenance` | 恢复归档记忆 / 立即执行维护 |
-| `search_memories` | 显式查询，**纯读**：不激活、不计访问 |
-| `list_memories` / `export_memories` / `memory_stats` / `search_archive` | 查看、导出、统计（含待脱水会话）、翻查归档 |
+| `dehydrate` | Topic-split, dehydrate and write the not-yet-processed part of the conversation. Safe to call repeatedly — only new turns are processed; `scope="pending"` sweeps all sessions; `dry_run` previews |
+| `remember` | Write one memory explicitly; replace/reinforce/dedupe/conflict rules still apply |
+| `consolidate` | Merge near-duplicate memories; preview by default |
+| `list_conflicts` / `resolve_conflict` / `undo_supersede` | Review pending conflicts, keep new / old / both, or reverse a supersede |
+| `forget` | Irreversible hard delete; get the user's explicit confirmation first |
+| `restore_archived` / `run_maintenance` | Restore an archived memory / run maintenance now |
+| `search_memories` | Explicit query, **read-only**: no activation, no access count |
+| `list_memories` / `export_memories` / `memory_stats` / `search_archive` | Browse, export, stats (including sessions awaiting dehydration), search the archive |
 
-脱水只在调用 `dehydrate` 时发生。注入块 `<engramtide-memory session="…">` 携带当前
-会话 ID，模型调用时直接使用。没来得及脱水的对话原文会一直保留在库里，之后随时可以用
-`dehydrate(scope="pending")` 补上。
+Dehydration only happens when `dehydrate` is called. The injected block
+`<engramtide-memory session="…">` carries the current session ID for the model to use.
+Conversation text that hasn't been dehydrated stays in the database and can be processed
+later with `dehydrate(scope="pending")`.
 
 <details>
-<summary>环境变量与网络安全说明</summary>
+<summary>Environment variables and network security</summary>
 
-| 变量 | 默认值 | 说明 |
+| Variable | Default | Description |
 | --- | --- | --- |
-| `ENGRAMTIDE_MCP_HOST` | `127.0.0.1` | 监听地址；可信局域网可改为 `0.0.0.0` |
-| `ENGRAMTIDE_MCP_PORT` | `8765` | 监听端口 |
-| `ENGRAMTIDE_MCP_PATH` | `/mcp` | Streamable HTTP 端点路径 |
-| `ENGRAMTIDE_MCP_ALLOWED_HOSTS` | 本机 Host | 非本机监听时必填，多个值用逗号分隔 |
-| `ENGRAMTIDE_MCP_ALLOWED_ORIGINS` | 本机 Origin | 浏览器客户端跨域访问时按需配置 |
-| `ENGRAMTIDE_DB_PATH` | 继承 `MEMORY_DB_PATH` | 服务使用的 SQLite 文件 |
-| `ENGRAMTIDE_SESSION_TTL_SECONDS` | `86400` | 空闲会话过期时间 |
-| `ENGRAMTIDE_MAX_SESSIONS` | `32` | 同时保留的会话上限，超出时淘汰最久未用的 |
-| `ENGRAMTIDE_HOOK_TOKEN` | 空 | 设置后 hook 请求必须带 `Authorization: Bearer <token>`（settings 中用 `headers` + `allowedEnvVars` 传入） |
-| `HOOK_ENABLED` | `true` | 关闭后只记录对话原文、不注入 |
-| `HOOK_DEDUP_INJECTED` | `true` | 关闭后每轮完整注入 |
-| `HOOK_MIN_PROMPT_CHARS` | `4` | 更短的输入不注入 |
-| `HOOK_MAX_CONTEXT_CHARS` | `9000` | 注入文本上限（Claude Code 上限 10000） |
-| `HOOK_EMBED_TIMEOUT_SECONDS` | `4` | 超时即放弃本轮注入；须小于 hook 的 `timeout` |
-| `HOOK_BUFFER_RETENTION_DAYS` | `7` | 已脱水对话原文的保留期；未脱水的永不自动清理 |
+| `ENGRAMTIDE_MCP_HOST` | `127.0.0.1` | Bind address; use `0.0.0.0` only on a trusted LAN |
+| `ENGRAMTIDE_MCP_PORT` | `8765` | Port |
+| `ENGRAMTIDE_MCP_PATH` | `/mcp` | Streamable HTTP endpoint path |
+| `ENGRAMTIDE_MCP_ALLOWED_HOSTS` | local Host | Required when not bound to loopback; comma-separated |
+| `ENGRAMTIDE_MCP_ALLOWED_ORIGINS` | local Origin | Set for browser clients making cross-origin requests |
+| `ENGRAMTIDE_DB_PATH` | inherits `MEMORY_DB_PATH` | SQLite file used by the service |
+| `ENGRAMTIDE_SESSION_TTL_SECONDS` | `86400` | Idle session expiry |
+| `ENGRAMTIDE_MAX_SESSIONS` | `32` | Max sessions kept; least recently used are evicted |
+| `ENGRAMTIDE_HOOK_TOKEN` | empty | If set, hook requests must send `Authorization: Bearer <token>` (pass it via `headers` + `allowedEnvVars` in settings) |
+| `HOOK_ENABLED` | `true` | When off, only record conversation text, no injection |
+| `HOOK_DEDUP_INJECTED` | `true` | When off, inject in full every turn |
+| `HOOK_MIN_PROMPT_CHARS` | `4` | Shorter inputs are not injected |
+| `HOOK_MAX_CONTEXT_CHARS` | `9000` | Injection size cap (Claude Code's limit is 10000) |
+| `HOOK_EMBED_TIMEOUT_SECONDS` | `4` | Skip injection this turn on timeout; must be below the hook `timeout` |
+| `HOOK_BUFFER_RETENTION_DAYS` | `7` | Retention for dehydrated conversation text; undehydrated text is never auto-deleted |
 
-MCP 端点不提供 OAuth 或 Token 鉴权。默认仅绑定回环地址；只有在网络内所有设备均可信、
-且有防火墙隔离时才应监听 `0.0.0.0`。此时必须将实际服务器地址（含端口）写入
-`ENGRAMTIDE_MCP_ALLOWED_HOSTS`；浏览器型客户端还需配置 Origin。MCP 和 hook 端点都
-启用官方 SDK 的 Host/Origin 校验。会话状态保存在进程内，服务重启后会在下一个 prompt
-时自动重建；长期记忆和对话原文都在 SQLite 中，不受影响。**不要直接将该端口暴露到公网。**
+The MCP endpoint has no OAuth or token auth. It binds to loopback by default; only listen on
+`0.0.0.0` when every device on the network is trusted and firewalled. In that case, put the
+real server address (with port) in `ENGRAMTIDE_MCP_ALLOWED_HOSTS`, and configure Origin for
+browser clients. Both MCP and hook endpoints use the official SDK's Host/Origin validation.
+Session state lives in the process and is rebuilt on the next prompt after a restart;
+long-term memories and conversation text live in SQLite and are unaffected. **Do not expose
+this port to the public internet.**
 
-对话原文（`conversation_turns` 表）是脱水的输入，含用户的完整对话内容。`memory_stats`
-会显示其行数，脱水后按保留期清理。
+Conversation text (the `conversation_turns` table) is the input to dehydration and contains
+the user's full conversations. `memory_stats` shows its row count; it is cleaned up after
+dehydration according to the retention period.
 
 </details>
 
-## 对话命令
+## CLI commands
 
-| 命令 | 说明 |
+| Command | Description |
 | --- | --- |
-| `/exit` `/quit` | 结束会话，触发话题分割 + 脱水 + 写入管线，退出程序 |
-| `/memories` | 打印数据库中最近 10 条记忆 |
-| `/consolidate` | 合并近重复记忆（LLM 融合 + supersede 落库） |
-| `/consolidate preview` | 预览合并候选对（零成本，不执行） |
-| `/debug on` / `off` | 开关调试日志 |
-| `/debug decay` `surface` `activation` `retrieval` `context` | 见[上文](#它敢让你查也敢让你关) |
-| `/stats` | 记忆规模、按类型分布、近 30 天净增长、DB 体积 |
-| `/maintenance` | 立即执行冷归档 + supersede 清理 + 埋点保留期清理 |
-| `/archive <关键词>` | 翻查已归档的记忆（归档不是删除） |
+| `/exit` `/quit` | End the session: topic split + dehydrate + write, then exit |
+| `/memories` | Print the 10 most recent memories |
+| `/consolidate` | Merge near-duplicates (LLM fusion + supersede) |
+| `/consolidate preview` | Preview merge candidates (free, no changes) |
+| `/conflicts` | List pending conflicts between new and old memories |
+| `/conflicts resolve <n> <new\|old\|both>` | Resolve a conflict: keep new, old, or both |
+| `/debug on` / `off` | Toggle debug logging |
+| `/debug decay` `surface` `activation` `retrieval` `context` `conflicts` | See [above](#inspect-everything-switch-off-anything) |
+| `/stats` | Memory count, type distribution, 30-day net growth, DB size |
+| `/maintenance` | Run cold archiving + supersede cleanup + log retention now |
+| `/archive <keyword>` | Search archived memories (archiving is not deleting) |
 
-## 为什么这么设计
+## Why it works this way
 
-EngramTide 并不试图复刻人脑，而是从认知科学中提取可以落地的软件机制。四个直接影响
-了实现的结论：
+EngramTide doesn't try to replicate the brain. It takes findings from cognitive science that
+can become software mechanisms. Four of them directly shaped the implementation:
 
-- **记忆需要时间维度。** Ebbinghaus（1885）对保持与遗忘的定量研究，是 episodic 和
-  emotional 会随时间衰减、而不是永久保持固定权重的依据。
-- **语境可以唤醒记忆。** Collins & Loftus（1975）的
-  [扩散激活理论](https://doi.org/10.1037/0033-295X.82.6.407)，被工程化为 embedding
-  空间中的 Context-Aware 激活。
-- **检索不到不等于消失。** Bjork & Bjork（1992）区分存储强度与提取强度，这是「沉底
-  记忆保留而非删除、可在合适语境重新出现」的直接来源。
-- **用过的记忆留得更久。** Roediger & Karpicke（2006）的
-  [提取增强效应](https://doi.org/10.1111/j.1467-9280.2006.01693.x)，对应衰减公式里
-  `1 + ln(1 + access_count)` 这一项。
+- **Memory needs a time dimension.** Ebbinghaus's (1885) quantitative work on retention and
+  forgetting is why episodic and emotional memories decay over time instead of keeping a
+  fixed weight.
+- **Context can bring memories back.** Collins & Loftus's (1975)
+  [spreading activation theory](https://doi.org/10.1037/0033-295X.82.6.407) becomes
+  context-aware activation in embedding space.
+- **Not retrieved is not gone.** Bjork & Bjork (1992) distinguish storage strength from
+  retrieval strength — the direct source of "sunk memories are kept, not deleted, and can
+  return in the right context".
+- **Used memories last longer.** Roediger & Karpicke's (2006)
+  [testing effect](https://doi.org/10.1111/j.1467-9280.2006.01693.x) is the
+  `1 + ln(1 + access_count)` term in the decay formula.
 
-再加上 Park et al.（2023）[Generative Agents](https://doi.org/10.1145/3586183.3606763)
-的记忆流架构——EngramTide 在此基础上进一步区分「生成新的反思」与「重新浮现已有记忆」，
-让重要经历能够主动进入当前上下文。
+On top of that, the memory stream of Park et al. (2023),
+[Generative Agents](https://doi.org/10.1145/3586183.3606763) — EngramTide further separates
+"generating a new reflection" from "resurfacing an existing memory", so important
+experiences can enter the current context on their own.
 
-> 一句话：记忆不是静态资料，而是会遗忘、会因使用而改变，也会被当下语境重新唤醒的
-> 动态状态。
+> In one line: memory is not static data. It is a living state that fades, changes with
+> use, and can be woken by the present moment.
 
-## 附录
+## Appendix
 
-### 衰减与激活公式
+### Decay and activation formulas
 
-| 类型 | 衰减率 | 说明 |
+| Type | Decay rate | Notes |
 |------|--------|------|
-| semantic | 0 | 永不衰减 |
-| procedural | 0 | 永不衰减 |
-| episodic | `0.05` | 标准艾宾浩斯 |
-| emotional | `0.05 × (1 - arousal × 0.7)` | 唤醒度越高衰减越慢 |
+| semantic | 0 | Never decays |
+| procedural | 0 | Never decays |
+| episodic | `0.05` | Standard Ebbinghaus |
+| emotional | `0.05 × (1 - arousal × 0.7)` | Higher arousal, slower decay |
 
 ```text
 multiplier = exp(-rate × hours_elapsed / (24 × (1 + ln(1 + access_count))))
 new_weight = max(0.01, old_weight × multiplier)
 ```
 
-逐轮激活（衰减是乘法通道，激活是加法通道）：
+Per-turn activation (decay is the multiplicative channel, activation the additive one):
 
 ```text
-sim > SIMILARITY_HIGH                    → weight = min(1.0, weight + 0.2)，access_count + 1
-SIMILARITY_MID < sim ≤ SIMILARITY_HIGH   → weight = min(1.0, weight + 0.05)，同会话每记忆至多 1 次
-单轮激活上限 30 条（按相似度降序截断）
+sim > SIMILARITY_HIGH                    → weight = min(1.0, weight + 0.2), access_count + 1
+SIMILARITY_MID < sim ≤ SIMILARITY_HIGH   → weight = min(1.0, weight + 0.05), at most once per memory per session
+At most 30 activations per turn (highest similarity first)
 ```
 
-### 浮现规则
+### Surfacing rules
 
-| 优先级 | 条件 | 阈值 |
+| Priority | Condition | Threshold |
 |--------|------|------|
-| R1 | procedural | 永远浮现 |
-| R2 | emotional | `arousal > 0.7` 且 `decay_weight > 0.3` |
+| R1 | procedural | Always surfaces |
+| R2 | emotional | `arousal > 0.7` and `decay_weight > 0.3` |
 | R3 | unresolved | `decay_weight > 0.2` |
-| R4 | episodic 近期 | `≤ 3 天` 且 `decay_weight > 0.5` |
+| R4 | recent episodic | `≤ 3 days` and `decay_weight > 0.5` |
 
-超出上限（8 条）时按 R1 > R2 > R3 > R4 截断，同规则内按 decay_weight 降序。
+Beyond the cap (8), R1 > R2 > R3 > R4; within a rule, by decay_weight descending.
 
-### 项目结构
+### Project layout
 
 ```text
 EngramTide/
-├── config.py              # 全部阈值、功能开关与服务配置
-├── main.py                # CLI 主循环（衰减→浮现→逐轮激活→检索→上下文→写入）
+├── config.py              # All thresholds, feature flags and service config
+├── main.py                # CLI loop (decay → surface → activate → retrieve → context → write)
 ├── engramtide/
-│   ├── api.py             # EngramTide / EngramTideSession Facade
-│   ├── service.py         # MemoryService：hook 注入读路径 + MCP 写路径
-│   ├── hooks/             # Claude Code HTTP hook 路由（UserPromptSubmit / Stop / PostCompact）
-│   └── mcp/               # Streamable HTTP 服务：MCP 工具 + 挂载 hook 路由
+│   ├── api.py             # EngramTide / EngramTideSession facade
+│   ├── service.py         # MemoryService: hook read path + MCP write path
+│   ├── hooks/             # Claude Code HTTP hook routes (UserPromptSubmit / Stop / PostCompact)
+│   └── mcp/               # Streamable HTTP server: MCP tools + mounted hook routes
 ├── core/
-│   ├── memory_store.py    # SQLite 存储层（CRUD + meta + FTS5 + 归档表）
-│   ├── vector_index.py    # 进程内归一化向量矩阵缓存（一次矩阵乘算全量相似度）
-│   ├── maintenance.py     # 冷归档 / supersede 清理 / 埋点保留期
-│   ├── embedding.py       # Embedding API 客户端
-│   ├── dehydrator.py      # 话题分割 + 分段脱水
-│   ├── retriever.py       # 向量 + 关键词双通道检索
-│   ├── context_builder.py # Constitutional AI 上下文 + Token 预算
-│   ├── chat.py            # LLM 聊天调用
-│   ├── decay.py           # 衰减引擎 + 浮现 + 逐轮激活
-│   ├── memory_writer.py   # 类型感知写入管线
-│   └── consolidator.py    # 记忆合并与去重
-├── prompts/               # 交互宪法 / hook 注入模板 / 脱水 / 话题分割 / 记忆融合
-├── utils/                 # 余弦相似度、UTC 时间工具、Token 保守估算器
+│   ├── memory_store.py    # SQLite storage (CRUD + meta + FTS5 + archive + conflict tables)
+│   ├── vector_index.py    # In-process normalized vector matrix cache (one matmul for all similarities)
+│   ├── conflict.py        # Conflict candidate recall + batched relation judgment
+│   ├── maintenance.py     # Cold archiving / supersede cleanup / log retention
+│   ├── embedding.py       # Embedding API client
+│   ├── dehydrator.py      # Topic splitting + per-segment dehydration
+│   ├── retriever.py       # Vector + keyword two-channel retrieval
+│   ├── context_builder.py # Constitutional-AI-style context + token budget
+│   ├── llm.py             # LLM backend: OpenAI-compatible HTTP or local claude CLI
+│   ├── chat.py            # Chat replies for the CLI
+│   ├── decay.py           # Decay engine + surfacing + per-turn activation
+│   ├── memory_writer.py   # Type-aware write pipeline
+│   └── consolidator.py    # Consolidation, dedup and daily fragment merge
+├── prompts/               # Interaction constitution / hook template / dehydration / topic split / fusion
+├── utils/                 # Cosine similarity, UTC time helpers, conservative token estimator
 ├── scripts/
-│   ├── rebuild_embeddings.py    # 改维度/换模型后的全库 embedding 重建
-│   ├── calibrate_thresholds.py  # SIMILARITY_MID / HIGH 重标定（P95/P25 协议）
-│   └── claude_hook.py           # 旧版 Claude Code 的 command hook 兜底（仅标准库）
-├── tests/                 # 单元 + 集成测试（401 项）
-└── data/                  # SQLite 数据库存放目录
+│   ├── rebuild_embeddings.py    # Rebuild all embeddings after changing model or dimension
+│   ├── calibrate_thresholds.py  # SIMILARITY_MID / HIGH recalibration (P95/P25 protocol)
+│   ├── import_diary.py          # Import Markdown diaries as memories
+│   └── claude_hook.py           # Command-hook fallback for older Claude Code (stdlib only)
+├── tests/                 # Unit + integration tests (577)
+└── data/                  # SQLite database directory
 ```
 
-### 技术栈
+### Tech stack
 
-- **语言：** Python 3.10+
-- **数据库：** SQLite（含 WAL 模式）
-- **向量存储：** numpy float32 BLOB 存入 SQLite（入库即 L2 归一化，默认 512 维）
-- **向量检索：** numpy 归一化矩阵乘暴力检索。**刻意不上 faiss / HNSW**——活跃记忆
-  2 万条以内，暴力矩阵乘比 ANN 更快，且不需要额外索引内存、持久化与增删同步；
-  越过 `ANN_BACKEND_THRESHOLD` 会提示改用 `sqlite-vec`
-- **LLM：** DeepSeek（OpenAI-compatible 接口）
-- **Embedding：** 独立 OpenAI-compatible `/v1/embeddings` provider
-- **关键词索引：** SQLite 内置 FTS5（`trigram` 分词，零新依赖）；rapidfuzz 作二级降级
-- **Agent 协议：** Claude Code HTTP hook（注入）+ MCP Streamable HTTP（写入，官方 Python SDK）
+- **Language:** Python 3.10+
+- **Database:** SQLite (WAL mode)
+- **Vector storage:** numpy float32 BLOBs in SQLite (L2-normalized on write, 512 dims by default)
+- **Vector search:** brute-force normalized matrix multiply. **Deliberately no faiss / HNSW** —
+  under ~20k active memories, a matmul is faster than ANN and needs no extra index memory,
+  persistence or add/delete sync. Past `ANN_BACKEND_THRESHOLD` it suggests switching to
+  `sqlite-vec`
+- **LLM:** any OpenAI-compatible endpoint (DeepSeek by default), or the local `claude` CLI
+- **Embedding:** separate OpenAI-compatible `/v1/embeddings` provider
+- **Keyword index:** SQLite built-in FTS5 (`trigram` tokenizer, no new dependency); rapidfuzz as fallback
+- **Agent protocol:** Claude Code HTTP hooks (injection) + MCP Streamable HTTP (writes, official Python SDK)
 
-### 运行测试
+### Running tests
 
 ```powershell
 pytest -p asyncio -o asyncio_mode=auto
 ```
 
-测试套件共 **401 项**，覆盖衰减数学、激活阈值边界、浮现筛选、写入管线、话题分割回退、
-双通道打分、Token 预算截断、会话上限、合并候选与端到端、Python API、hook 注入
-（去重/重放/fail-open/安全校验）与 Python API 路径的逐字段等价性、脱水增量与幂等、
-MCP 工具发现契约、功能开关回退等价性和核心流程回归。其中包含严格的毫秒级性能
-基准，结果会受到机器负载与硬件性能影响。
+**577 tests** cover decay math, activation threshold boundaries, surfacing, the write
+pipeline, conflict recall and judgment with rule fallback, topic-split fallback,
+two-channel scoring, token-budget truncation, session caps, consolidation end to end, the
+Python API, hook injection (dedup / replay / fail-open / security checks) and field-level
+equivalence with the Python API path, incremental and idempotent dehydration, the claude CLI
+backend, the MCP tool contract, feature-flag fallback equivalence, and core regressions.
+Some are strict millisecond-level performance benchmarks whose results depend on machine
+load and hardware.
 
-## 许可证
+## License
 
-本项目基于 [MIT License](LICENSE) 开源。
+[MIT License](LICENSE).
 
 ---
 
 <div align="center">
 
-如果 EngramTide 对你有帮助，欢迎提出 Issue、提交 Pull Request，或给项目一个 Star。
+If EngramTide helps you, issues, pull requests and stars are all welcome.
 
 </div>
