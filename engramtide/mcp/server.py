@@ -23,6 +23,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from engramtide import EngramTide
 from engramtide.hooks.claude_code import build_hook_handlers
 from engramtide.service import MemoryService
+from engramtide.tree import TREE_MEMORIES_PATH, build_tree_handler
 
 
 def _env_int(name: str, default: int) -> int:
@@ -39,6 +40,8 @@ PATH = os.getenv("ENGRAMTIDE_MCP_PATH", "/mcp").strip()
 if not PATH.startswith("/"):
     raise ValueError("ENGRAMTIDE_MCP_PATH must start with '/'")
 HOOK_TOKEN = os.getenv("ENGRAMTIDE_HOOK_TOKEN", "").strip() or None
+# 记忆树只读接口的令牌；不设就不开 /tree/memories
+TREE_TOKEN = os.getenv("ENGRAMTIDE_TREE_TOKEN", "").strip() or None
 
 
 def _csv_env(name: str) -> list[str]:
@@ -113,6 +116,11 @@ for _path, _handler in build_hook_handlers(
     token=HOOK_TOKEN,
 ).items():
     mcp.custom_route(_path, methods=["POST"], include_in_schema=False)(_handler)
+
+if TREE_TOKEN:
+    mcp.custom_route(TREE_MEMORIES_PATH, methods=["GET"], include_in_schema=False)(
+        build_tree_handler(get_service, security=mcp.settings.transport_security, token=TREE_TOKEN)
+    )
 
 
 # ── 写入 ─────────────────────────────────────────────────
